@@ -41,8 +41,10 @@ void glShaderSource_soloader(GLuint shader, GLsizei count,
 // deja que el hardware escale la misma proyeccion/quad del juego para
 // llenar el panel, sin tocar glOrtho ni los vertices del juego.
 void glViewport_soloader(GLint x, GLint y, GLsizei width, GLsizei height);
+void gl_apply_viewport(void);
+void gl_reapply_tex_filter(void);
 
-// Fase 4: fuerza GL_LINEAR en min/mag filter de cada textura subida --
+// Fase 4: fuerza GL_LINEAR / GL_NEAREST en min/mag filter de cada textura subida --
 // evita que vitaGL trate una textura sin mipmaps como "incompleta" (se
 // renderiza blanco puro), mismo fix validado en Zenonia2-vita/Zenonia3-vita.
 void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,

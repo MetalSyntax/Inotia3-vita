@@ -36,6 +36,14 @@ extern unsigned int setting_button_remap[SETTING_BUTTON_REMAP_COUNT];
 // speed the game up, its logic is frame-locked. Applied in patch.c MainProcess_hook.
 extern int setting_fps;
 
+// Display & overlay options (parity with Inotia 4 / Zenonia 2 / Zenonia 3)
+extern int setting_filter;     // 0 = smooth (GL_LINEAR), 1 = sharp (GL_NEAREST)
+extern int setting_aspect;     // 0 = full screen (960x544), 1 = original 5:3 (906x544)
+extern int setting_msaa;       // 0 = OFF, 1 = 2X, 2 = 4X (applied on boot)
+extern int setting_show_fps;   // 0 = off, 1 = on
+extern int setting_hud_hidden; // 0 = shown, 1 = hidden (L+R)
+extern int setting_lang;       // 0 = English, 1 = Español, 2 = Português
+
 void settings_load();
 void settings_save();
 void settings_reset();

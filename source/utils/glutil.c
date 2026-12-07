@@ -12,6 +12,8 @@
 #include "utils/utils.h"
 #include "utils/dialog.h"
 #include "utils/logger.h"
+#include "utils/settings.h"
+#include "vita_menu.h"
 
 #include <stdio.h>
 #include <malloc.h>
@@ -37,6 +39,8 @@ void gl_preload() {
 #endif
 }
 
+static int gl_initialized = 0;
+
 void gl_init() {
     // Corrida 78: MULTISAMPLE_4X was an unexamined leftover from this repo's
     // original SoLoBoP boilerplate -- both ../Zenonia2-vita and
@@ -55,7 +59,10 @@ void gl_init() {
     // before vglInitExtended.
     // A/B test: portrait flicker appeared after switching to double buffering (cd6bcbc).
     vglUseTripleBuffering(GL_TRUE);
-    vglInitExtended(0, 960, 544, 6 * 1024 * 1024, SCE_GXM_MULTISAMPLE_NONE);
+    SceGxmMultisampleMode msaa = vita_menu_msaa_mode();
+    vglInitExtended(0, 960, 544, 6 * 1024 * 1024, msaa);
+    gl_initialized = 1;
+    gl_apply_viewport();
 }
 
 void gl_swap() {
@@ -63,21 +70,61 @@ void gl_swap() {
     // SCE common dialog), not vsync -- passing GL_TRUE here every frame made
     // vitaGL check for dialog compositing even when none is open. Common
     // dialogs (dialog.c) pass GL_TRUE themselves while actually active.
+    vita_menu_render();
+    vita_menu_mark_stable();
     vglSwapBuffers(GL_FALSE);
+}
+
+void gl_apply_viewport(void) {
+    if (!gl_initialized) return;
+    if (setting_aspect)
+        glViewport(27, 0, 906, 544);
+    else
+        glViewport(0, 0, 960, 544);
 }
 
 void glViewport_soloader(GLint x, GLint y, GLsizei width, GLsizei height) {
     static int log_count = 0;
     if (log_count < 10) {
-        l_debug("[GL] glViewport requested x=%d y=%d w=%d h=%d -- forcing 0,0,960,544", x, y, width, height);
+        l_debug("[GL] glViewport requested x=%d y=%d w=%d h=%d -- applying Vita viewport", x, y, width, height);
         log_count++;
     }
-    glViewport(0, 0, 960, 544);
+    gl_apply_viewport();
 }
 
-static void force_linear_filter(GLenum target) {
-    glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+#define MAX_TRACKED_TEX 1024
+static GLuint tracked_tex[MAX_TRACKED_TEX];
+static int tracked_tex_n = 0;
+
+static void track_bound_tex(void) {
+    GLint tex = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+    if (tex <= 0) return;
+    for (int i = 0; i < tracked_tex_n; i++)
+        if (tracked_tex[i] == (GLuint)tex) return;
+    if (tracked_tex_n < MAX_TRACKED_TEX)
+        tracked_tex[tracked_tex_n++] = (GLuint)tex;
+}
+
+static void apply_tex_filter(GLenum target) {
+    GLint filt = setting_filter ? GL_NEAREST : GL_LINEAR;
+    glTexParameteri(target, GL_TEXTURE_MIN_FILTER, filt);
+    glTexParameteri(target, GL_TEXTURE_MAG_FILTER, filt);
+}
+
+void gl_reapply_tex_filter(void) {
+    if (!gl_initialized) return;
+    GLint prev = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev);
+    GLint filt = setting_filter ? GL_NEAREST : GL_LINEAR;
+    for (int i = 0; i < tracked_tex_n; i++) {
+        if (glIsTexture(tracked_tex[i])) {
+            glBindTexture(GL_TEXTURE_2D, tracked_tex[i]);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filt);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filt);
+        }
+    }
+    glBindTexture(GL_TEXTURE_2D, (GLuint)prev);
 }
 
 // Corrida 25: Corrida 24 showed pixel_sample(n=0) for the real
@@ -171,7 +218,9 @@ void glTexImage2D_soloader(GLenum target, GLint level, GLint internalformat,
         log_count++;
     }
     glTexImage2D(target, level, internalformat, width, height, border, format, type, pixels);
-    force_linear_filter(target);
+    if (target == GL_TEXTURE_2D && level == 0)
+        track_bound_tex();
+    apply_tex_filter(target);
 }
 
 void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset, GLint yoffset,
@@ -188,7 +237,7 @@ void glTexSubImage2D_soloader(GLenum target, GLint level, GLint xoffset, GLint y
         log_count++;
     }
     glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels);
-    force_linear_filter(target);
+    apply_tex_filter(target);
 }
 
 void glClearColorx_soloader(GLfixed red, GLfixed green, GLfixed blue, GLfixed alpha) {

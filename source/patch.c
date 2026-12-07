@@ -3164,26 +3164,19 @@ static so_hook h_VP_DrawObj, h_VP_DrawObjectAni_Normal, h_VP_DrawObjectRepeat,
 static char *g_ptr_PLAYER_ShortcutBar;
 static uint8_t *g_ptr_PLAYER_nShortcutIndex; // 1-byte global in the 1-3-2 .so
 
-// Dimmed slots: pause(1), EMPTY circles(3-8; assigned ones -- type 1 skill
-// incl. its cooldown pie, type 2 item -- stay visible, see UI_SHORTCUT_Draw
-// out_ghidra.c:129705), d-pad(0xc),
-// attack(0xd), shop(0xe). Map(2) and portraits(9-11) always stay fully visible.
+// Hide all touch-control overlays (pause, 6 skill/item slots, d-pad, attack, shop)
+// when HUD is hidden; keep map (2) and party portraits (9..11) visible.
 static int wr_vp_dimmed(int idx) {
     if (!wr_touch_ui_hidden()) return 0;
-    if (idx >= 3 && idx <= 8) {
-        int e = (g_ptr_PLAYER_nShortcutIndex ? *g_ptr_PLAYER_nShortcutIndex : 0) - 3 + idx;
-        return !(g_ptr_PLAYER_ShortcutBar && e >= 0 && e < 12 && // PLAYER_ShortcutBar = 12 x 0xc bytes
-                 g_ptr_PLAYER_ShortcutBar[e * 0xc] != 0);
-    }
-    return idx == 1 || idx == 0xc || idx == 0xd || idx == 0xe;
+    return idx == 1 || (idx >= 3 && idx <= 8) || idx == 0xc || idx == 0xd || idx == 0xe;
 }
 
-// 1% opacity rather than a skipped draw, so the HUD stays touchable (touch
-// hit-testing never goes through these draw callbacks).
-#define VP_DIM_CONTINUE(h, idx) do { int d_ = wr_vp_dimmed(idx); \
-    if (d_) gl_set_alpha_mul(0.01f); \
+// Skip drawing completely when dimmed (0% opacity), so no ghost alpha or
+// GL_COLOR_ARRAY/glColor4f interference occurs; touch hit-testing is independent.
+#define VP_DIM_CONTINUE(h, idx) do { \
+    if (wr_vp_dimmed(idx)) return; \
     SO_CONTINUE_VOID(h, idx); \
-    if (d_) gl_set_alpha_mul(1.0f); } while (0)
+} while (0)
 
 static void VP_DrawObj_hook(int idx)                { VP_DIM_CONTINUE(h_VP_DrawObj, idx); }
 static void VP_DrawObjectAni_Normal_hook(int idx)   { VP_DIM_CONTINUE(h_VP_DrawObjectAni_Normal, idx); }
@@ -3714,5 +3707,24 @@ void so_patch(void) {
         l_warn("wr_touch L+R hide-UI chord: one or more VP_Draw* symbols not found in .dynsym -- "
                "hooks skipped, the chord will still toggle g_touch_ui_hidden but nothing will "
                "visually change");
+    }
+}
+
+typedef int (*fn_gmaeloader_lang_load_t)(int);
+typedef void (*fn_resmgr_remove_t)(void *, const char *);
+
+void patch_reload_language(void) {
+    uintptr_t mgr_slot = so_symbol(&so_mod, "theResourceManager");
+    uintptr_t addr_remove = so_symbol(&so_mod, "_ZN15ResourceManager6RemoveEPKc");
+    if (mgr_slot && *(void **)mgr_slot && addr_remove) {
+        ((fn_resmgr_remove_t)(addr_remove | 1))(*(void **)mgr_slot, "memorytext_en.dat");
+    }
+
+    uintptr_t addr = so_symbol(&so_mod, "GMAELOADER_LanguageLoad");
+    if (addr) {
+        l_info("[Lang] Reloading language texts (setting_lang=%d)", setting_lang);
+        ((fn_gmaeloader_lang_load_t)(addr | 1))(0);
+    } else {
+        l_warn("[Lang] GMAELOADER_LanguageLoad not found in .dynsym -- restart required to apply language");
     }
 }

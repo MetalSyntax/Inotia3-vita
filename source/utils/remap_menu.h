@@ -13,7 +13,10 @@
 // fatal_error() already does for its message dialog. Persists the result via
 // settings_save() before returning. Meant to be invoked from the main loop
 // when wr_touch.c detects the button-remap-menu chord.
+void remap_menu_init(void);
 void remap_menu_run(void);
+void remap_menu_run_modal(void);
+int remap_menu_crash_modal_active(void);
 
 // Cycles setting_fps 15 -> 23 -> 25 -> 30 -> 15, saves it, and shows the new value as an OSD toast.
 void fps_menu_cycle(void);

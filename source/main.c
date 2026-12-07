@@ -239,6 +239,7 @@ int main() {
         if (wr_take_present_request()) {
             wr_touch_draw_menu_highlight();
             osd_draw();
+            overlay_draw_fps();
             gl_swap();
         }
     }

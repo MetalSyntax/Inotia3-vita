@@ -14,6 +14,7 @@
 #include "utils/logger.h"
 #include "utils/utils.h"
 #include "utils/settings.h"
+#include "utils/remap_menu.h"
 
 #include <string.h>
 
@@ -81,6 +82,7 @@ void soloader_init_all() {
     }
 
     settings_load();
+    remap_menu_init();
     l_success("Settings loaded.");
 
     so_relocate(&so_mod);

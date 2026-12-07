@@ -4,10 +4,12 @@
  */
 #include "overlay.h"
 #include "utils/glutil.h"
+#include "utils/settings.h"
 #include "utils/utils.h"
 
 #include <vitaGL.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 // Fuente bitmap 8x8 ASCII (32..127), Zenonia4-vita loader/preloader.c.
@@ -134,11 +136,16 @@ static void ov_flush(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
 }
 
 static GLboolean s_tex0, s_tex1, s_tc0, s_tc1, s_carr, s_blend, s_cull, s_depth, s_scissor, s_alpha;
+static GLfloat s_proj[16], s_mv[16];
+static GLint s_mat_mode;
 
 // The game leaves arbitrary state behind (scissor, texture unit 1's mask,
 // translated modelview...): save it, draw like SGL_grpFillRect's hook does
 // (unit 0 + white texture, patch.c), and restore everything in overlay_end().
+// Uses glGetFloatv/glLoadMatrixf instead of glPushMatrix/glPopMatrix because
+// vitaGL's projection stack is only 2 levels deep.
 void overlay_begin(void) {
+    glGetIntegerv(GL_MATRIX_MODE, &s_mat_mode);
     glActiveTexture(GL_TEXTURE1);
     glClientActiveTexture(GL_TEXTURE1);
     s_tex1 = glIsEnabled(GL_TEXTURE_2D);
@@ -169,20 +176,21 @@ void overlay_begin(void) {
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
+    glGetFloatv(GL_PROJECTION_MATRIX, s_proj);
+    glGetFloatv(GL_MODELVIEW_MATRIX, s_mv);
     glMatrixMode(GL_PROJECTION);
-    glPushMatrix();
     glLoadIdentity();
     glOrthof(0.0f, 960.0f, 544.0f, 0.0f, -1.0f, 1.0f);
     glMatrixMode(GL_MODELVIEW);
-    glPushMatrix();
     glLoadIdentity();
 }
 
 void overlay_end(void) {
     glMatrixMode(GL_PROJECTION);
-    glPopMatrix();
+    glLoadMatrixf(s_proj);
     glMatrixMode(GL_MODELVIEW);
-    glPopMatrix();
+    glLoadMatrixf(s_mv);
+    glMatrixMode(s_mat_mode);
     glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
     if (!s_tex0) glDisable(GL_TEXTURE_2D);
     if (!s_tc0) glDisableClientState(GL_TEXTURE_COORD_ARRAY);
@@ -200,24 +208,33 @@ void overlay_end(void) {
     glClientActiveTexture(GL_TEXTURE0);
 }
 
-// Carnivores-vita style corner brackets: arms 25% of the side capped at 20px,
-// dark teal outline (#0E3A40) under an Inotia HUD cyan core (#5FF0FF).
-void overlay_brackets(float x0, float y0, float x1, float y1) {
+// Carnivores-vita style corner brackets: arms 25% of the side capped at 20px.
+void overlay_brackets_color(float x0, float y0, float x1, float y1,
+                            uint8_t r, uint8_t g, uint8_t b, uint8_t a,
+                            uint8_t out_r, uint8_t out_g, uint8_t out_b, uint8_t out_a) {
     float lx = (x1 - x0) * 0.25f, ly = (y1 - y0) * 0.25f;
     if (lx > 20.0f) lx = 20.0f;
     if (ly > 20.0f) ly = 20.0f;
     for (int p = 0; p < 2; p++) {
-        float t = 3.0f, g = p == 0 ? 2.0f : 0.0f;
-        const float r[8][4] = {
+        float t = 3.0f, pad = p == 0 ? 2.0f : 0.0f;
+        const float rects[8][4] = {
             { x0 - t, y0 - t, x0 + lx, y0 }, { x0 - t, y0, x0, y0 + ly },
             { x1 - lx, y0 - t, x1 + t, y0 }, { x1, y0, x1 + t, y0 + ly },
             { x0 - t, y1, x0 + lx, y1 + t }, { x0 - t, y1 - ly, x0, y1 },
             { x1 - lx, y1, x1 + t, y1 + t }, { x1, y1 - ly, x1 + t, y1 },
         };
-        for (int i = 0; i < 8; i++) ov_quad(r[i][0] - g, r[i][1] - g, r[i][2] + g, r[i][3] + g);
-        if (p == 0) ov_flush(0x0e, 0x3a, 0x40, 204);
-        else        ov_flush(0x5f, 0xf0, 0xff, 230);
+        for (int i = 0; i < 8; i++) {
+            ov_quad(rects[i][0] - pad, rects[i][1] - pad, rects[i][2] + pad, rects[i][3] + pad);
+        }
+        if (p == 0) ov_flush(out_r, out_g, out_b, out_a);
+        else        ov_flush(r, g, b, a);
     }
+}
+
+void overlay_brackets(float x0, float y0, float x1, float y1) {
+    overlay_brackets_color(x0, y0, x1, y1,
+                           0x5f, 0xf0, 0xff, 230,
+                           0x0e, 0x3a, 0x40, 204);
 }
 
 static char s_osd_msg[64];
@@ -248,15 +265,46 @@ void osd_draw(void) {
     ov_flush(40, 170, 255, alpha);
     ov_quad(box_x, box_y, box_x + box_w, box_y + 2.0f);
     ov_flush(40, 170, 255, (uint8_t) (alpha * 0.7f));
-    float x = box_x + 18.0f, y = box_y + 14.0f;
-    for (const char *s = s_osd_msg; *s; s++, x += 8.0f * scale) {
+    overlay_text(box_x + 18.0f, box_y + 14.0f, scale, 240, 245, 255, alpha, s_osd_msg);
+    overlay_end();
+}
+
+void overlay_rect(float x, float y, float w, float h, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    ov_quad(x, y, x + w, y + h);
+    ov_flush(r, g, b, a);
+}
+
+void overlay_text(float x, float y, float scale, uint8_t r, uint8_t g, uint8_t b, uint8_t a, const char *s) {
+    for (; *s; s++, x += 8.0f * scale) {
         unsigned char c = (unsigned char) *s;
         if (c < 32 || c > 127) c = '?';
         for (int row = 0; row < 8; row++)
             for (int col = 0; col < 8; col++)
-                if ((font8x8_basic[c - 32][row] >> (7 - col)) & 1)
+                if ((font8x8_basic[c - 32][row] >> (7 - col)) & 1) {
                     ov_quad(x + col * scale, y + row * scale, x + (col + 1) * scale, y + (row + 1) * scale);
+                    if (ov_n >= OV_MAX_QUADS) ov_flush(r, g, b, a);
+                }
     }
-    ov_flush(240, 245, 255, alpha);
+    ov_flush(r, g, b, a);
+}
+
+void overlay_draw_fps(void) {
+    static uint64_t t0 = 0;
+    static int frames = 0, shown = 0;
+    uint64_t now = current_timestamp_ms();
+    frames++;
+    if (!t0) {
+        t0 = now;
+    } else if (now - t0 >= 1000) {
+        shown = (int) (frames * 1000ULL / (now - t0));
+        frames = 0;
+        t0 = now;
+    }
+    if (!setting_show_fps) return;
+    char s[16];
+    snprintf(s, sizeof(s), "%d FPS", shown);
+    overlay_begin();
+    overlay_rect(4.0f, 4.0f, 128.0f, 24.0f, 0, 0, 0, 160);
+    overlay_text(12.0f, 8.0f, 2.0f, 64, 255, 64, 255, s);
     overlay_end();
 }

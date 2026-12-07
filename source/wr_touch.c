@@ -99,6 +99,8 @@ static inline int makeword(int x, int y) {
 #define UICTRL_OFF_CLICK_CB     0x28
 
 #define WR_MENU_CURSOR_VIRTUAL_HW_ID (WR_VIRTUAL_HW_ID_BASE + 100) // distinct from BUTTON_MAP's 0..11
+#define PAUSE_MENU_RECT_COUNT 7
+#define PAUSE_MENU_RECTS_OFFSET 0x0016d74c
 
 static void *g_ui_list_control = NULL;  // &UI_listControl (a struct instance, not a pointer-to-struct)
 // CIRCLE = back/close (wr_circle_back) -- engine globals, resolved in wr_touch_init.
@@ -112,8 +114,21 @@ static int (*g_popupmsg_presskey)(int);
 // IsIfreeEvent(), then per-GAMESTATE ad-hoc handlers (pause menu, shops...).
 static uint8_t *g_npc_popup, *g_choice_popup, *g_wipe_popup;
 static int (*g_is_ifree_event)(void);
+static int (*g_sgl_get_screen_orient)(void);
+static int (*g_sgl_get_screen_w)(void);
+static int (*g_sgl_get_screen_h)(void);
+static int (*g_sgl_get_device_w)(void);
+static int (*g_sgl_get_device_h)(void);
+static const int32_t *g_pause_menu_rects = NULL; // 7 x {x0, y0, x1, y1} in 480x320
+
+enum {
+    MENU_MODE_NONE = 0,
+    MENU_MODE_UILIST = 1,
+    MENU_MODE_PAUSE = 2,
+};
+
 static int g_menu_cursor_index = -1;
-static int g_was_active = 0;
+static int g_was_menu_mode = MENU_MODE_NONE;
 
 static int popup_active(void) {
     return (g_popupmsg_bOn && *g_popupmsg_bOn) || (g_npc_popup && *g_npc_popup) ||
@@ -144,40 +159,108 @@ static void ui_entry_rect(int idx, int *cx, int *cy, int *w, int *h) {
     *h  = e ? *(int32_t *) (e + UICTRL_OFF_HEIGHT)  : 0;
 }
 
-// Re-evaluates cursor validity/entry each call (cheap: a handful of struct
-// reads) and returns whether menu-cursor mode should currently intercept the
-// D-pad/Cross. Also owns (re)picking a starting selection whenever this just
-// became active, or the current index falls off a resized/changed control list.
-static int wr_touch_menu_cursor_active(void) {
-    int now_active = ui_list_count() > 0 && !popup_active() && (!g_is_ifree_event || (g_is_ifree_event() & 0xff)); // C bool return: low byte only
-    if (!now_active) {
-        g_menu_cursor_index = -1;
-    } else if (!g_was_active || g_menu_cursor_index < 0 ||
-               g_menu_cursor_index >= ui_list_count() || !ui_entry_clickable(g_menu_cursor_index)) {
-        g_menu_cursor_index = -1;
-        for (int i = 0; i < ui_list_count(); i++) {
-            if (ui_entry_clickable(i)) { g_menu_cursor_index = i; break; }
-        }
-    }
-    g_was_active = now_active;
-    return now_active && g_menu_cursor_index >= 0;
+static int pause_menu_active(void) {
+    return g_pause_menu_rects && g_state_nState && g_gamestate_nState &&
+           *g_state_nState == 7 && *g_gamestate_nState == 3;
 }
 
-// dir: 0=up, 1=down, 2=left, 3=right. Simple weighted directional-nav
-// heuristic: candidates must lie (strictly) on the pressed side along the
-// primary axis; score favors small primary-axis distance, penalizing
-// secondary-axis offset more heavily so a straight neighbor wins over a
-// diagonal one.
-static int find_nearest_in_direction(int current_idx, int dir) {
+static int pause_entry_clickable(int idx) {
+    if (!g_pause_menu_rects || idx < 0 || idx >= PAUSE_MENU_RECT_COUNT) return 0;
+    const int32_t *r = &g_pause_menu_rects[idx * 4];
+    return r[2] > r[0] && r[3] > r[1] &&
+           r[0] >= -10 && r[1] >= -10 && r[2] <= 490 && r[3] <= 330;
+}
+
+static void pause_entry_rect(int idx, int *cx, int *cy, int *w, int *h) {
+    const int32_t *r = &g_pause_menu_rects[idx * 4];
+    *cx = (r[0] + r[2]) / 2;
+    *cy = (r[1] + r[3]) / 2;
+    *w  = r[2] - r[0];
+    *h  = r[3] - r[1];
+}
+
+static int menu_entry_count(int mode) {
+    if (mode == MENU_MODE_UILIST) return ui_list_count();
+    if (mode == MENU_MODE_PAUSE)  return PAUSE_MENU_RECT_COUNT;
+    return 0;
+}
+
+static int menu_entry_clickable(int mode, int idx) {
+    if (mode == MENU_MODE_UILIST) return ui_entry_clickable(idx);
+    if (mode == MENU_MODE_PAUSE)  return pause_entry_clickable(idx);
+    return 0;
+}
+
+static void menu_entry_rect(int mode, int idx, int *cx, int *cy, int *w, int *h) {
+    if (mode == MENU_MODE_UILIST) { ui_entry_rect(idx, cx, cy, w, h); return; }
+    if (mode == MENU_MODE_PAUSE)  { pause_entry_rect(idx, cx, cy, w, h); return; }
+    *cx = *cy = *w = *h = 0;
+}
+
+// Re-evaluates cursor validity/entry each call and returns the active menu mode
+// (MENU_MODE_UILIST, MENU_MODE_PAUSE, or MENU_MODE_NONE).
+static int wr_touch_menu_cursor_mode(void) {
+    int mode = MENU_MODE_NONE;
+    if (!popup_active()) {
+        if (ui_list_count() > 0 && (!g_is_ifree_event || (g_is_ifree_event() & 0xff))) {
+            mode = MENU_MODE_UILIST;
+        } else if (pause_menu_active()) {
+            mode = MENU_MODE_PAUSE;
+        }
+    }
+
+    int count = menu_entry_count(mode);
+    if (mode == MENU_MODE_NONE || count <= 0) {
+        g_menu_cursor_index = -1;
+        g_was_menu_mode = MENU_MODE_NONE;
+        return MENU_MODE_NONE;
+    }
+
+    if (g_was_menu_mode != mode || g_menu_cursor_index < 0 ||
+        g_menu_cursor_index >= count || !menu_entry_clickable(mode, g_menu_cursor_index)) {
+        g_menu_cursor_index = -1;
+        for (int i = 0; i < count; i++) {
+            if (menu_entry_clickable(mode, i)) { g_menu_cursor_index = i; break; }
+        }
+    }
+    g_was_menu_mode = mode;
+    return (g_menu_cursor_index >= 0) ? mode : MENU_MODE_NONE;
+}
+
+// Inverse of SGL_ChangeOrientationPosition (libgame.so 0xbf108): maps logical
+// 480x320 coordinates into raw device coordinates expected by handleCletEvent.
+static void logical_to_device_pos(int lx, int ly, int *dx, int *dy) {
+    int orient = g_sgl_get_screen_orient ? g_sgl_get_screen_orient() : 0;
+    int scr_w  = g_sgl_get_screen_w ? g_sgl_get_screen_w() : 480;
+    int scr_h  = g_sgl_get_screen_h ? g_sgl_get_screen_h() : 320;
+    int dev_w  = g_sgl_get_device_w ? g_sgl_get_device_w() : 960;
+    int dev_h  = g_sgl_get_device_h ? g_sgl_get_device_h() : 544;
+    if (scr_w <= 0) scr_w = 480;
+    if (scr_h <= 0) scr_h = 320;
+
+    if (orient == 3) {
+        *dy = dev_w - (lx * dev_w + scr_w / 2) / scr_w;
+        *dx = (ly * dev_h + scr_h / 2) / scr_h;
+    } else if (orient == 1) {
+        *dy = (lx * dev_w + scr_w / 2) / scr_w;
+        *dx = dev_h - (ly * dev_h + scr_h / 2) / scr_h;
+    } else {
+        *dx = (lx * dev_w + scr_w / 2) / scr_w;
+        *dy = (ly * dev_h + scr_h / 2) / scr_h;
+    }
+}
+
+// dir: 0=up, 1=down, 2=left, 3=right.
+static int find_nearest_in_direction(int mode, int current_idx, int dir) {
     int cx, cy, cw, ch;
-    ui_entry_rect(current_idx, &cx, &cy, &cw, &ch);
+    menu_entry_rect(mode, current_idx, &cx, &cy, &cw, &ch);
     int best = -1;
     long best_score = -1;
-    int count = ui_list_count();
+    int count = menu_entry_count(mode);
     for (int i = 0; i < count; i++) {
-        if (i == current_idx || !ui_entry_clickable(i)) continue;
+        if (i == current_idx || !menu_entry_clickable(mode, i)) continue;
         int ex, ey, ew, eh;
-        ui_entry_rect(i, &ex, &ey, &ew, &eh);
+        menu_entry_rect(mode, i, &ex, &ey, &ew, &eh);
         int dx = ex - cx, dy = ey - cy;
         int primary, secondary;
         switch (dir) {
@@ -192,96 +275,74 @@ static int find_nearest_in_direction(int current_idx, int dir) {
     return best;
 }
 
-// Moves the selection (D-pad edges) and, on a fresh Cross press, synthesizes
-// an ordinary tap (DOWN immediately followed by UP, same slot pool BUTTON_MAP
-// uses) at the selected entry's real on-screen center.
-static void wr_touch_process_menu_cursor(unsigned int now_buttons, unsigned int prev_buttons,
+static void release_menu_confirm_slot(wr_native_event_fn native_event) {
+    for (int s = 0; s < WR_MAX_TOUCH_POINT; s++) {
+        if (slotHwId[s] == WR_MENU_CURSOR_VIRTUAL_HW_ID) {
+            native_event(WR_TOUCH_UP, s + 1, makeword(slotX[s], slotY[s]), active_slot_count());
+            slotHwId[s] = -1;
+        }
+    }
+}
+
+// Moves the selection (D-pad edges) and drives CROSS press/release across
+// frames so the engine's press+release touch cycle always fires reliably.
+static void wr_touch_process_menu_cursor(int mode, unsigned int now_buttons, unsigned int prev_buttons,
                                           wr_native_event_fn native_event) {
     int up    = (now_buttons & SCE_CTRL_UP)    && !(prev_buttons & SCE_CTRL_UP);
     int down  = (now_buttons & SCE_CTRL_DOWN)  && !(prev_buttons & SCE_CTRL_DOWN);
     int left  = (now_buttons & SCE_CTRL_LEFT)  && !(prev_buttons & SCE_CTRL_LEFT);
     int right = (now_buttons & SCE_CTRL_RIGHT) && !(prev_buttons & SCE_CTRL_RIGHT);
-    int confirm = (now_buttons & SCE_CTRL_CROSS) && !(prev_buttons & SCE_CTRL_CROSS);
+    int cross_now  = (now_buttons & SCE_CTRL_CROSS) != 0;
+    int cross_prev = (prev_buttons & SCE_CTRL_CROSS) != 0;
 
     int dir = up ? 0 : down ? 1 : left ? 2 : right ? 3 : -1;
     if (dir >= 0) {
-        int next = find_nearest_in_direction(g_menu_cursor_index, dir);
+        int next = find_nearest_in_direction(mode, g_menu_cursor_index, dir);
         if (next >= 0) g_menu_cursor_index = next;
     }
 
-    if (confirm && g_menu_cursor_index >= 0) {
-        int cx, cy, w, h;
-        ui_entry_rect(g_menu_cursor_index, &cx, &cy, &w, &h);
+    if (!cross_now) {
+        release_menu_confirm_slot(native_event);
+    } else if (!cross_prev && g_menu_cursor_index >= 0) {
+        release_menu_confirm_slot(native_event);
+        int cx, cy, w, h, dx, dy;
+        menu_entry_rect(mode, g_menu_cursor_index, &cx, &cy, &w, &h);
+        logical_to_device_pos(cx, cy, &dx, &dy);
         int slot = -1;
         for (int s = 0; s < WR_MAX_TOUCH_POINT; s++) if (slotHwId[s] == -1) { slot = s; break; }
         if (slot >= 0) {
             slotHwId[slot] = WR_MENU_CURSOR_VIRTUAL_HW_ID;
-            slotX[slot] = cx;
-            slotY[slot] = cy;
-            native_event(WR_TOUCH_DOWN, slot + 1, makeword(cx, cy), active_slot_count());
-            native_event(WR_TOUCH_UP, slot + 1, makeword(cx, cy), active_slot_count());
-            slotHwId[slot] = -1;
+            slotX[slot] = dx;
+            slotY[slot] = dy;
+            native_event(WR_TOUCH_DOWN, slot + 1, makeword(dx, dy), active_slot_count());
         }
     }
 }
 
-// Call once per frame, right before gl_swap() -- draws a simple highlight
-// outline around the currently-selected control so D-pad navigation has
-// visible feedback (the engine's own "pressed" cursor visuals are driven by
-// touch events we deliberately don't synthesize for mere hovering, only for
-// the actual confirm tap -- see wr_touch_process_menu_cursor()).
+// Call once per frame, right before gl_swap() -- draws corner brackets around
+// the currently-selected control via overlay_begin()/overlay_end() (safe with
+// vitaGL's 2-deep projection stack and GL_TEXTURE1): white in Main Menu /
+// UI_listControl menus, Inotia HUD cyan/blue (#5FF0FF) in the Pause Menu.
 void wr_touch_draw_menu_highlight(void) {
-    if (!wr_touch_menu_cursor_active()) return;
+    int mode = wr_touch_menu_cursor_mode();
+    if (mode == MENU_MODE_NONE) return;
     int cx, cy, w, h;
-    ui_entry_rect(g_menu_cursor_index, &cx, &cy, &w, &h);
+    menu_entry_rect(mode, g_menu_cursor_index, &cx, &cy, &w, &h);
     if (w <= 0) w = 40;
     if (h <= 0) h = 40;
-    // Corner brackets only (Carnivores-vita input.c draw_overlay style): pad 2,
-    // thickness 1.5, arms 25% of the side capped at 10 -- all in 480x320 logical units.
-    float x0 = cx - w / 2.0f - 2.0f, x1 = cx + w / 2.0f + 2.0f;
-    float y0 = cy - h / 2.0f - 2.0f, y1 = cy + h / 2.0f + 2.0f;
-    const float t = 1.5f;
-    float lx = (x1 - x0) * 0.25f, ly = (y1 - y0) * 0.25f;
-    if (lx > 10.0f) lx = 10.0f;
-    if (ly > 10.0f) ly = 10.0f;
-    const float r[8][4] = {
-        { x0 - t, y0 - t, x0 + lx, y0 }, { x0 - t, y0, x0, y0 + ly },          // top-left
-        { x1 - lx, y0 - t, x1 + t, y0 }, { x1, y0, x1 + t, y0 + ly },          // top-right
-        { x0 - t, y1, x0 + lx, y1 + t }, { x0 - t, y1 - ly, x0, y1 },          // bottom-left
-        { x1 - lx, y1, x1 + t, y1 + t }, { x1, y1 - ly, x1 + t, y1 },          // bottom-right
-    };
-    static GLfloat verts[8 * 12]; // static: vitaGL may read client arrays after we return
 
-    GLboolean tex2d = glIsEnabled(GL_TEXTURE_2D);
-    GLboolean blend = glIsEnabled(GL_BLEND);
-    GLboolean cull = glIsEnabled(GL_CULL_FACE);   // quads can be culled under the y-down ortho (Corrida 92)
-    GLboolean carr = glIsEnabled(GL_COLOR_ARRAY); // a live color array would override glColor4f
-    glDisable(GL_TEXTURE_2D);
-    glDisable(GL_CULL_FACE);
-    glDisableClientState(GL_COLOR_ARRAY);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glEnableClientState(GL_VERTEX_ARRAY);
-    glVertexPointer(2, GL_FLOAT, 0, verts);
-    // Pass 0: dark teal outline (#0E3A40) 1 unit wider so it reads on parchment buttons;
-    // pass 1: Inotia HUD cyan core (#5FF0FF).
-    for (int p = 0; p < 2; p++) {
-        float g = p == 0 ? 1.0f : 0.0f;
-        for (int i = 0; i < 8; i++) {
-            float a0 = r[i][0] - g, b0 = r[i][1] - g, a1 = r[i][2] + g, b1 = r[i][3] + g;
-            GLfloat *v = &verts[i * 12];
-            v[0] = a0; v[1] = b0; v[2] = a1; v[3]  = b0; v[4]  = a1; v[5]  = b1;
-            v[6] = a0; v[7] = b0; v[8] = a1; v[9]  = b1; v[10] = a0; v[11] = b1;
-        }
-        if (p == 0) glColor4f(0x0e / 255.0f, 0x3a / 255.0f, 0x40 / 255.0f, 0.8f);
-        else        glColor4f(0x5f / 255.0f, 0xf0 / 255.0f, 0xff / 255.0f, 0.9f);
-        glDrawArrays(GL_TRIANGLES, 0, 8 * 6);
+    float x0 = (cx - w / 2.0f - 2.0f) * 2.0f;
+    float x1 = (cx + w / 2.0f + 2.0f) * 2.0f;
+    float y0 = (cy - h / 2.0f - 2.0f) * 1.7f;
+    float y1 = (cy + h / 2.0f + 2.0f) * 1.7f;
+
+    overlay_begin();
+    if (mode == MENU_MODE_PAUSE) {
+        overlay_brackets(x0, y0, x1, y1);
+    } else {
+        overlay_brackets_color(x0, y0, x1, y1, 255, 255, 255, 240, 20, 24, 32, 210);
     }
-    glColor4f(1.0f, 1.0f, 1.0f, 1.0f); // restore a sane default before the next frame's game draws
-    if (tex2d) glEnable(GL_TEXTURE_2D); else glDisable(GL_TEXTURE_2D);
-    if (!blend) glDisable(GL_BLEND);
-    if (cull) glEnable(GL_CULL_FACE);
-    if (carr) glEnableClientState(GL_COLOR_ARRAY);
+    overlay_end();
 }
 
 void wr_touch_init(void) {
@@ -301,15 +362,23 @@ void wr_touch_init(void) {
         l_warn("wr_touch_init: UI_listControl not found -- "
                "D-pad menu navigation disabled, touch/BUTTON_MAP unaffected");
     }
-    g_state_nState      = (int16_t *) so_symbol(&so_mod, "STATE_nState");
-    g_gamestate_nState  = (int32_t *) so_symbol(&so_mod, "GAMESTATE_nState");
-    g_popupmsg_bOn      = (uint8_t *) so_symbol(&so_mod, "POPUPMSG_bOn");
-    g_keyset_nData      = (int32_t *) so_symbol(&so_mod, "KEYSET_nData");
-    g_popupmsg_presskey = (void *) so_symbol(&so_mod, "POPUPMSG_PressKey");
-    g_npc_popup         = (uint8_t *) so_symbol(&so_mod, "NPCPopup");
-    g_choice_popup      = (uint8_t *) so_symbol(&so_mod, "isChoicePopupActive");
-    g_wipe_popup        = (uint8_t *) so_symbol(&so_mod, "WipeOutPopup");
-    g_is_ifree_event    = (void *) so_symbol(&so_mod, "IsIfreeEvent");
+    g_state_nState          = (int16_t *) so_symbol(&so_mod, "STATE_nState");
+    g_gamestate_nState      = (int32_t *) so_symbol(&so_mod, "GAMESTATE_nState");
+    g_popupmsg_bOn          = (uint8_t *) so_symbol(&so_mod, "POPUPMSG_bOn");
+    g_keyset_nData          = (int32_t *) so_symbol(&so_mod, "KEYSET_nData");
+    g_popupmsg_presskey     = (void *) so_symbol(&so_mod, "POPUPMSG_PressKey");
+    g_npc_popup             = (uint8_t *) so_symbol(&so_mod, "NPCPopup");
+    g_choice_popup          = (uint8_t *) so_symbol(&so_mod, "isChoicePopupActive");
+    g_wipe_popup            = (uint8_t *) so_symbol(&so_mod, "WipeOutPopup");
+    g_is_ifree_event        = (void *) so_symbol(&so_mod, "IsIfreeEvent");
+    g_sgl_get_screen_orient = (void *) so_symbol(&so_mod, "SGL_GetScreenOrientation");
+    g_sgl_get_screen_w      = (void *) so_symbol(&so_mod, "SGL_GetScreenWidth");
+    g_sgl_get_screen_h      = (void *) so_symbol(&so_mod, "SGL_GetScreenHeight");
+    g_sgl_get_device_w      = (void *) so_symbol(&so_mod, "SGL_GetDeviceWidth");
+    g_sgl_get_device_h      = (void *) so_symbol(&so_mod, "SGL_GetDeviceHeight");
+    if (so_mod.text_base) {
+        g_pause_menu_rects = (const int32_t *) ((uintptr_t) so_mod.text_base + PAUSE_MENU_RECTS_OFFSET);
+    }
 }
 
 void wr_process_touch(wr_native_event_fn native_event) {
@@ -321,6 +390,8 @@ void wr_process_touch(wr_native_event_fn native_event) {
     for (int r = 0; r < touch.reportNum && r < WR_MAX_HW_REPORTS; r++) {
         int hwId = touch.report[r].id;
         int x = touch.report[r].x / TOUCH_PANEL_SCALE;
+        if (setting_aspect)
+            x = (x - 27) * 960 / 906;
         int y = touch.report[r].y / TOUCH_PANEL_SCALE;
         if (x < 0) x = 0; else if (x > 960) x = 960;
         if (y < 0) y = 0; else if (y > 544) y = 544;
@@ -476,13 +547,11 @@ static unsigned int g_prev_buttons = 0;
 // those two for the frame the chord fires, same as REMAP_MENU_CHORD_MASK's
 // own comment describes, so toggling never ALSO fires a spurious item tap.
 #define TOGGLE_TOUCH_UI_CHORD_MASK (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER)
-// START+SELECT cycles the FPS setting (fps_menu_cycle, remap_menu.c).
+// START+SELECT opens the unified options menu (remap_menu_run, remap_menu.c).
 #define FPS_CHORD_MASK (SCE_CTRL_START | SCE_CTRL_SELECT)
 
-static int g_touch_ui_hidden = 1; // default: HUD cluster at 1% opacity (patch.c wr_vp_dimmed)
-
 int wr_touch_ui_hidden(void) {
-    return g_touch_ui_hidden;
+    return setting_hud_hidden;
 }
 
 // CIRCLE = back/close. Uses the engine's own Android BACK: nativeEvent(2, 4 /*KEYCODE_BACK*/)
@@ -523,6 +592,13 @@ static unsigned int read_pad(void) {
 }
 
 void wr_process_buttons(wr_native_event_fn native_event) {
+    if (remap_menu_crash_modal_active()) {
+        release_virtual_slots(native_event);
+        remap_menu_run_modal();
+        g_prev_buttons = read_pad();
+        return;
+    }
+
     unsigned int buttons = read_pad();
 
     unsigned int consumed_mask = 0;
@@ -533,23 +609,19 @@ void wr_process_buttons(wr_native_event_fn native_event) {
               (g_prev_buttons & FPS_CHORD_MASK) != FPS_CHORD_MASK;
     if (remap || fps) {
         release_virtual_slots(native_event);
-        if (remap) remap_menu_run(); // blocks (own gl_swap() loop) until the flow finishes
-        else fps_menu_cycle();
+        remap_menu_run(); // blocks (own gl_swap() loop) until the menu closes
         g_prev_buttons = read_pad(); // re-sync so held chord buttons don't fire taps
         return; // skip this frame's normal dispatch; next frame resumes as usual
     }
 
     // L+R without SELECT -- toggle hiding the on-screen touch-control
-    // graphics (see TOGGLE_TOUCH_UI_CHORD_MASK above). Unlike the remap
-    // chord above, this does NOT return early: it only needs to consume
-    // LTRIGGER/RTRIGGER's own individual BUTTON_MAP taps for this frame, via
-    // consumed_mask below, same as every other BUTTON_MAP entry already
-    // checks.
+    // graphics (see TOGGLE_TOUCH_UI_CHORD_MASK above).
     if ((buttons & TOGGLE_TOUCH_UI_CHORD_MASK) == TOGGLE_TOUCH_UI_CHORD_MASK &&
         (buttons & SCE_CTRL_SELECT) == 0 &&
         (g_prev_buttons & TOGGLE_TOUCH_UI_CHORD_MASK) != TOGGLE_TOUCH_UI_CHORD_MASK) {
-        g_touch_ui_hidden = !g_touch_ui_hidden;
-        osd_show(g_touch_ui_hidden ? "TOUCH CONTROLS: HIDDEN" : "TOUCH CONTROLS: SHOWN");
+        setting_hud_hidden = !setting_hud_hidden;
+        settings_save();
+        osd_show(setting_hud_hidden ? "TOUCH CONTROLS: HIDDEN" : "TOUCH CONTROLS: SHOWN");
         consumed_mask |= TOGGLE_TOUCH_UI_CHORD_MASK;
     }
 
@@ -557,7 +629,11 @@ void wr_process_buttons(wr_native_event_fn native_event) {
         wr_circle_back(native_event);
     consumed_mask |= SCE_CTRL_CIRCLE; // CIRCLE is back-only, never a BUTTON_MAP tap
 
-    int in_menu_cursor_mode = wr_touch_menu_cursor_active();
+    int menu_mode = wr_touch_menu_cursor_mode();
+    int in_menu_cursor_mode = (menu_mode != MENU_MODE_NONE);
+    if (!in_menu_cursor_mode) {
+        release_menu_confirm_slot(native_event);
+    }
 
     for (size_t i = 0; i < WR_BUTTON_MAP_COUNT; i++) {
         const wr_button_map_t *m = &BUTTON_MAP[i];
@@ -607,7 +683,7 @@ void wr_process_buttons(wr_native_event_fn native_event) {
     }
 
     if (in_menu_cursor_mode) {
-        wr_touch_process_menu_cursor(buttons, g_prev_buttons, native_event);
+        wr_touch_process_menu_cursor(menu_mode, buttons, g_prev_buttons, native_event);
     }
 
     g_prev_buttons = buttons;

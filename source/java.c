@@ -32,6 +32,7 @@
 #include <so_util/so_util.h>
 
 #include "utils/logger.h"
+#include "utils/settings.h"
 #include "wr_timer.h"
 #include "reimpl/apk_zip.h"
 #include "audio.h"
@@ -328,17 +329,63 @@ jlong GetMaxMemory_stub(jmethodID id, va_list args) {
 // other byte=6px. Copied directly rather than calling into the .so: it's a
 // trivial, self-contained per-byte cost table with no dependency on
 // FONT_pFontData or any other .so-internal state.
-static int inotia3_char_width(const unsigned char *s, size_t i, size_t len, size_t *advance) {
-    if (s[i] == ' ') {
+static uint32_t inotia3_decode_utf8(const unsigned char *s, size_t i, size_t len, size_t *advance) {
+    unsigned char b0 = s[i];
+    if (b0 < 0x80) {
         *advance = 1;
-        return 4;
+        return b0;
     }
-    if (s[i] & 0x80) {
-        *advance = (i + 1 < len) ? 2 : 1;
-        return 9;
+    if ((b0 & 0xE0) == 0xC0 && i + 1 < len && (s[i + 1] & 0xC0) == 0x80) {
+        *advance = 2;
+        return ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)(s[i + 1] & 0x3F);
+    }
+    if ((b0 & 0xF0) == 0xE0 && i + 2 < len && (s[i + 1] & 0xC0) == 0x80 && (s[i + 2] & 0xC0) == 0x80) {
+        *advance = 3;
+        return ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(s[i + 1] & 0x3F) << 6) | (uint32_t)(s[i + 2] & 0x3F);
+    }
+    if ((b0 & 0xF8) == 0xF0 && i + 3 < len && (s[i + 1] & 0xC0) == 0x80 && (s[i + 2] & 0xC0) == 0x80 && (s[i + 3] & 0xC0) == 0x80) {
+        *advance = 4;
+        return ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(s[i + 1] & 0x3F) << 12) | ((uint32_t)(s[i + 2] & 0x3F) << 6) | (uint32_t)(s[i + 3] & 0x3F);
     }
     *advance = 1;
-    return 6;
+    return b0;
+}
+
+static unsigned char inotia3_fold_latin(uint32_t cp) {
+    if (cp < 0x80) return (unsigned char) cp;
+    switch (cp) {
+        case 0x00C0: case 0x00C1: case 0x00C2: case 0x00C3: case 0x00C4: case 0x00C5: return 'A';
+        case 0x00C7: return 'C';
+        case 0x00C8: case 0x00C9: case 0x00CA: case 0x00CB: return 'E';
+        case 0x00CC: case 0x00CD: case 0x00CE: case 0x00CF: return 'I';
+        case 0x00D1: return 'N';
+        case 0x00D2: case 0x00D3: case 0x00D4: case 0x00D5: case 0x00D6: return 'O';
+        case 0x00D9: case 0x00DA: case 0x00DB: case 0x00DC: return 'U';
+        case 0x00DD: return 'Y';
+        case 0x00E0: case 0x00E1: case 0x00E2: case 0x00E3: case 0x00E4: case 0x00E5: return 'a';
+        case 0x00E7: return 'c';
+        case 0x00E8: case 0x00E9: case 0x00EA: case 0x00EB: return 'e';
+        case 0x00EC: case 0x00ED: case 0x00EE: case 0x00EF: return 'i';
+        case 0x00F1: return 'n';
+        case 0x00F2: case 0x00F3: case 0x00F4: case 0x00F5: case 0x00F6: return 'o';
+        case 0x00F9: case 0x00FA: case 0x00FB: case 0x00FC: return 'u';
+        case 0x00FD: case 0x00FF: return 'y';
+        case 0x00A1: return '!';
+        case 0x00BF: return '?';
+        case 0x00BA: case 0x00AA: return 'o';
+        case 0x00AB: case 0x00BB: case 0x201C: case 0x201D: return '"';
+        case 0x2018: case 0x2019: return '\'';
+        case 0x2013: case 0x2014: return '-';
+        case 0x2026: return '.';
+        default: return 0;
+    }
+}
+
+static int inotia3_char_width(const unsigned char *s, size_t i, size_t len, size_t *advance) {
+    uint32_t cp = inotia3_decode_utf8(s, i, len, advance);
+    if (cp == ' ') return 4;
+    if (cp < 0x80 || inotia3_fold_latin(cp) != 0) return 6;
+    return 9;
 }
 
 // Corrida 44/59: shared greedy word-wrap, O(n) single pass, preferring to
@@ -575,7 +622,9 @@ static void inotia3_draw_line_cb(void *ctx_, size_t start, size_t end, int width
     for (size_t i = start; i < end;) {
         size_t advance;
         int cw = inotia3_char_width(ctx->str, i, end, &advance);
-        inotia3_draw_glyph(ctx->str[i], x, ctx->y + 3, ctx->rect_width);
+        uint32_t cp = inotia3_decode_utf8(ctx->str, i, end, &advance);
+        unsigned char glyph_ch = inotia3_fold_latin(cp);
+        if (glyph_ch) inotia3_draw_glyph(glyph_ch, x, ctx->y + 3, ctx->rect_width);
         x += cw;
         i += advance;
     }
@@ -810,7 +859,8 @@ jobject GetCountry_stub(jmethodID id, va_list args) {
 }
 
 jobject GetLanguage_stub(jmethodID id, va_list args) {
-    return jni->NewStringUTF(&jni, "en");
+    const char *lang = setting_lang == 1 ? "es" : (setting_lang == 2 ? "pt" : "en");
+    return jni->NewStringUTF(&jni, lang);
 }
 
 jobject CC_MD5_stub(jmethodID id, va_list args) {
@@ -886,6 +936,31 @@ jobject GetFileDescriptor_stub(jmethodID id, va_list args) {
 
     const char *name = jni->GetStringUTFChars(&jni, name_obj, NULL);
     jint *value = jni->GetIntArrayElements(&jni, value_arr, NULL);
+
+    if (strcmp(name, "memorytext_en.dat") == 0 && (setting_lang == 1 || setting_lang == 2)) {
+        const char *lang_name = (setting_lang == 1) ? "memorytext_es.dat" : "memorytext_pt.dat";
+        char lang_path[256];
+        struct stat lst;
+        snprintf(lang_path, sizeof(lang_path), "%s%s%s",
+                 INOTIA3_LOOSE_ASSETS_PATH, lang_name, INOTIA3_RES_NAME_APPEND);
+        if (stat(lang_path, &lst) != 0) {
+            snprintf(lang_path, sizeof(lang_path), "app0:/%s%s",
+                     lang_name, INOTIA3_RES_NAME_APPEND);
+        }
+        if (stat(lang_path, &lst) == 0) {
+            value[0] = 0;
+            value[1] = (jint) lst.st_size;
+            strncpy(g_pending_asset_path, lang_path, sizeof(g_pending_asset_path) - 1);
+            g_pending_asset_path[sizeof(g_pending_asset_path) - 1] = '\0';
+            g_pending_asset_is_loose = 1;
+            l_info("[Assets] GetFileDescriptor(\"%s\") -> lang override %s (length=%ld)",
+                   name, lang_path, (long) lst.st_size);
+            jni->ReleaseStringUTFChars(&jni, name_obj, (char *) name);
+            return 0;
+        } else {
+            l_error("[Assets] GetFileDescriptor(\"%s\") -> lang override NOT FOUND: %s", name, lang_path);
+        }
+    }
 
     char loose_path[256];
     snprintf(loose_path, sizeof(loose_path), "%s%s%s",
