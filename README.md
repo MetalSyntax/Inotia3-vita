@@ -246,7 +246,7 @@ This project is **free** and will stay free. If you enjoy it, a tip from **$1** 
 ## 👥 Credits
 
 - **Inotia 3: Children of Carnia** is intellectual property of **Com2uS**.
-- **Wonder Diaz**: This port.
+- **[MetalSyntax](https://github.com/MetalSyntax)**: This port.
 - **Android SO Loader** framework by [TheOfficialFloW](https://github.com/TheOfficialFloW/so_loader).
 - **vitaGL** graphics library by [Rinnegatamante](https://github.com/Rinnegatamante/vitaGL).
 - **FalsoJNI** library by [Rinnegatamante](https://github.com/Rinnegatamante/FalsoJNI).
